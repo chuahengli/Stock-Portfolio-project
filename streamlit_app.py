@@ -77,10 +77,12 @@ with st.sidebar:
         with st.spinner("Running the daily batch..."):
             ok, detail = run_batch_subprocess()
         if ok:
+            # Drop cached frames so the rerun reads post-batch data, not pre-batch.
+            st.cache_data.clear()
             st.success("Batch completed. Reloading...")
             st.rerun()
         else:
-            st.error("Batch failed. See logs/daily_log.txt")
+            st.error("Batch failed. Data was NOT refreshed. See logs/daily_log.txt")
             with st.expander("Output"):
                 st.code(detail or "(no output)")
 

@@ -7,7 +7,6 @@ import pandas as pd
 from datetime import datetime, date
 import re
 import uuid
-import numpy as np
 from contextlib import contextmanager
 import yfinance as yf
 import functools
@@ -365,9 +364,15 @@ def calc_nav_units(current_date: datetime, snapshot_df: pd.DataFrame):
 
 
 # Get historical orders dataframe
-def historical_orders_data():
-    query = f"SELECT * FROM historical_orders "
-    df = read_db(query)
+def historical_orders_data(date_up_to: str = None):
+    """All filled orders, optionally only those filled on or before
+    date_up_to ('YYYY-MM-DD')."""
+    query = "SELECT * FROM historical_orders"
+    if date_up_to is not None:
+        query += " WHERE substr(date_time, 1, 10) <= ?"
+    with db_contextmanager() as conn:
+        df = pd.read_sql_query(query, conn,
+                               params=(date_up_to,) if date_up_to is not None else None)
     return df
 
 # Calculate P/L for historical orders dataframe
@@ -392,36 +397,113 @@ def unrealised_p_l(today_date: datetime):
     return df
 
 
-def net_p_l(today_date: datetime):
-    """Aggregate realised order cash flows plus current position values/P&L by symbol, market, and currency."""
-    option_pattern = r'[A-Z]+\d{6}[CP]\d+'
-    historical_orders_p_l = historical_orders_data()
+def realised_cash_by_symbol(orders_df: pd.DataFrame, date_up_to: str = None):
+    """Sum filled-order cash flows per Symbol/Market/Currency (pure logic).
 
+    BUY = negative (cash out), SELL = positive (cash in); options use the
+    x100 multiplier via calculate_change. date_up_to ('YYYY-MM-DD') keeps
+    only fills on or before that day: date_time is TEXT
+    'YYYY-MM-DD HH:MM:SS.mmm', so the day prefix is compared, not the
+    full timestamp string.
+    """
+    out_cols = ['Symbol', 'Market', 'Currency', 'Net_P_L']
+    if orders_df is None or orders_df.empty:
+        return pd.DataFrame(columns=out_cols)
+    orders_df = orders_df.copy()
+    if date_up_to is not None and 'date_time' in orders_df.columns:
+        orders_df = orders_df[orders_df['date_time'].astype(str).str[:10] <= date_up_to]
+        if orders_df.empty:
+            return pd.DataFrame(columns=out_cols)
     # BUY = Negative (Cost), SELL = Positive (Revenue)
-    historical_orders_p_l['Change'] = historical_orders_p_l.apply(calculate_change, axis=1)
-
-    historical_orders_p_l = historical_orders_p_l.groupby(['Symbol', 'Market', 'Currency'])[['Change']].sum().reset_index().rename(columns={'Change': 'Net_P_L'})
-    
-    positions_mv = unrealised_p_l(today_date)
-    # Options contribute unrealised P_L; stocks contribute current Market_Value.
-    condition = positions_mv['Symbol'].astype(str).str.contains(option_pattern, regex=True)
-    positions_mv['Net_P_L'] = np.where(
-        condition, 
-        positions_mv['P_L'],
-        positions_mv['Market_Value']
+    orders_df['Change'] = orders_df.apply(calculate_change, axis=1)
+    out = (
+        orders_df.groupby(['Symbol', 'Market', 'Currency'])[['Change']]
+        .sum().reset_index().rename(columns={'Change': 'Net_P_L'})
     )
-    
-    positions_mv.drop(['Market_Value','P_L'], axis=1, inplace=True) 
-    dfs = [df for df in [historical_orders_p_l, positions_mv] if not df.empty]
-    if dfs:
-        net_P_L = pd.concat(dfs, ignore_index=True)
-    else:
-        net_P_L = historical_orders_p_l
+    return out[out_cols]
 
-    net_P_L = net_P_L.groupby(['Symbol', 'Market', 'Currency'])[['Net_P_L']].sum().reset_index()
+
+def combine_net_p_l(realised_df: pd.DataFrame, positions_df: pd.DataFrame):
+    """Final per-symbol aggregation (pure logic): realised cash plus each
+    held position's Market_Value, grouped by Symbol/Market/Currency.
+
+    Every position row -- option or stock -- contributes its VALUE, so the
+    two branches aggregate the same kind of quantity.
+    """
+    out_cols = ['Symbol', 'Market', 'Currency', 'Net_P_L']
+    frames = []
+    if realised_df is not None and not realised_df.empty:
+        frames.append(realised_df[out_cols])
+    if positions_df is not None and not positions_df.empty:
+        pos = positions_df.copy()
+        pos['Net_P_L'] = pos['Market_Value']
+        frames.append(pos[out_cols])
+    if not frames:
+        return pd.DataFrame(columns=out_cols)
+    return (
+        pd.concat(frames, ignore_index=True)
+        .groupby(['Symbol', 'Market', 'Currency'])[['Net_P_L']]
+        .sum().reset_index()
+    )
+
+
+def net_p_l(today_date: datetime, orders_df: pd.DataFrame = None):
+    """Aggregate realised order cash flows plus current position values by symbol, market, and currency.
+
+    orders_df is an optional already-loaded historical_orders frame: a
+    multi-date caller (rebuild_net_p_l) loads it once instead of re-reading
+    the table per date.
+    """
+    date_str = today_date.strftime('%Y-%m-%d')
+    if orders_df is None:
+        orders_df = historical_orders_data()
+    historical_orders_p_l = realised_cash_by_symbol(orders_df, date_str)
+    positions_mv = unrealised_p_l(today_date)
+    net_P_L = combine_net_p_l(historical_orders_p_l, positions_mv)
     # date is part of the PK, so each run's P/L row is retained alongside previous runs.
-    net_P_L['date'] = today_date.strftime('%Y-%m-%d')
+    net_P_L['date'] = date_str
     return net_P_L
+
+
+def rebuild_net_p_l(dates=None):
+    """Rebuild the net_p_l table, replacing each rewritten date's rows.
+
+    Covers every date in portfolio_snapshots (or the given list of
+    'YYYY-MM-DD' strings). Rows are recomputed with the current aggregation
+    rules and the affected dates are replaced inside one transaction: derived
+    tables are rebuilt, not patched in place. The DELETE is scoped to the
+    dates being rebuilt, so a subset rebuild never touches other dates'
+    history. Realised cash is scoped to each date, so a past date excludes
+    fills that happened later.
+    """
+    if dates is None:
+        dates = read_db(
+            "SELECT DISTINCT date FROM portfolio_snapshots ORDER BY date")["date"].tolist()
+    dates = list(dates)
+    if not dates:
+        print("Rebuilt net_p_l: no dates requested, nothing changed.")
+        return
+
+    orders_df = historical_orders_data()
+    rows = []
+    for date_str in dates:
+        day = net_p_l(datetime.fromisoformat(date_str), orders_df=orders_df)
+        if not day.empty:
+            rows.append(day)
+    all_rows = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
+        columns=["date", "Symbol", "Market", "Currency", "Net_P_L"])
+
+    marks = ",".join("?" for _ in dates)
+    with db_contextmanager() as conn:
+        conn.execute(f"DELETE FROM net_p_l WHERE date IN ({marks})", tuple(dates))
+        if not all_rows.empty:
+            conn.executemany(
+                "INSERT OR REPLACE INTO net_p_l (date, Symbol, Market, Currency, Net_P_L) "
+                "VALUES (?, ?, ?, ?, ?)",
+                all_rows[["date", "Symbol", "Market", "Currency", "Net_P_L"]]
+                .itertuples(index=False, name=None),
+            )
+    print(f"Rebuilt net_p_l: {len(dates)} dates, {len(all_rows)} rows written.")
 
 
 def get_latest_db_date(today_date: datetime = None):
@@ -832,8 +914,25 @@ def get_live_status() -> tuple[str, str]:
             get_meta("live_poller_detail", "") or "")
 
 
-def main():
+def main(argv=None):
+    """CLI for the derived-layer maintenance tasks.
+
+    `python -m source.db --rebuild-net-p-l` recomputes every snapshot date in
+    net_p_l. Run it once after changing the aggregation rules, and again if the
+    table is suspected stale. It is a writer, so it must not run while the
+    daily batch is mid-flight.
+    """
+    import argparse
+    parser = argparse.ArgumentParser(description="Portfolio DB maintenance")
+    parser.add_argument("--rebuild-net-p-l", action="store_true",
+                        help="Recompute net_p_l for every snapshot date")
+    args = parser.parse_args(argv)
+    if args.rebuild_net_p_l:
+        init_db()
+        rebuild_net_p_l()
+        return 0
+    parser.print_help()
     return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

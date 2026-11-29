@@ -118,7 +118,9 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
     db.insert_dataframe(snapshot_df, 'portfolio_snapshots')
     db.insert_dataframe(positions_df, 'positions')
 
-    db.insert_dataframe(db.net_p_l(current_date), 'net_p_l')
+    # Replace this date's rows rather than blind-upserting them, so a re-run
+    # cannot leave a row behind for a symbol that is no longer held.
+    db.rebuild_net_p_l(dates=[current_date.strftime('%Y-%m-%d')])
 
     # Static classification for the dashboard. Best-effort and gated to once a
     # day: it never fails the batch and never runs on the 10s render loop.
