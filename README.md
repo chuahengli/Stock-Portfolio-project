@@ -160,6 +160,7 @@ Windows Task Scheduler under your Windows user account. It updates SQLite, refre
 │   ├── fx.py                 # Dated USD/SGD rates: FRED history, rate_on(date)
 │   ├── db.py                 # SQLite schema, upserts, NAV/unit TWR, price history
 │   ├── dashboard.py          # Plotly figures and table formatting
+│   ├── recon.py              # Snapshot rebase, NAV/unit replay, reconciliation
 │   ├── live.py               # 10s moomoo quote poller (live_* tables only)
 │   └── export_powerbi.py     # SQLite → 8 star-schema CSVs for Power BI
 ├── tests/                    # Pure-logic unit tests (pytest)
@@ -200,15 +201,22 @@ rebuilt on every run. They can also be rebuilt without a full batch:
 `python -m source.db --rebuild-net-p-l`, `--rebuild-realised-pnl`,
 `--backfill-positions-sgd`.
 
+Snapshot totals reconcile against their own positions rows on every run. If a
+legacy date ever drifts, `python -m source.recon --check` lists the dates and
+`--rebuild-snapshot-totals` rebases the snapshot totals onto
+`SUM(positions.Market_Value_SGD)` and replays the NAV/unit chain (cash is
+preserved as observed).
+
 ## How to run the tests
 
 ```bash
 pipenv run python -m pytest tests/ -q
 ```
 
-91 pure-logic tests (~20 seconds, no database, network, or broker account required):
+99 pure-logic tests (~20 seconds, no database, network, or broker account required):
 cash-flow classification, TWR unitisation, order handling, option multipliers,
-trade-ledger sign conventions, FX rate lookup, FIFO realised P/L, and shutdown cleanup.
+trade-ledger sign conventions, FX rate lookup, FIFO realised P/L, snapshot
+reconciliation and the NAV replay, and shutdown cleanup.
 
 ## Known limitations
 

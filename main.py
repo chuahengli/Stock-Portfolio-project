@@ -188,46 +188,46 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
     return 0
 
 
-# Dates on or before this are exempt from the positions/snapshot consistency
-# check: the 7 legacy Jan-2026 snapshot dates are known-bad (their positions
-# predate reliable FX handling; backfilled deltas reach the tens of dollars).
-SGD_CONSISTENCY_EXEMPT_ON_OR_BEFORE = "2026-01-18"
-
-
 def check_positions_sgd_consistency(date_str: str) -> None:
-    """Compare SUM(positions.Market_Value_SGD) with the snapshot's
-    stocks + options for `date_str` and warn loudly when they disagree.
+    """Reconcile `date_str`'s stored totals against its own positions rows.
 
-    Both sides now convert at the SAME official dated FRED rate: the snapshot
-    totals via cleanup.sum_of_mv(..., date_str) and the per-row columns via
-    db.value_in_sgd. So these two numbers must agree to the cent, and a delta
-    is a real defect (a position row written at a different rate, a partial
-    write, or a stale snapshot row) rather than an FX spread. It still does
-    not raise: a warning in the nightly log is the signal, and raising would
-    abort the batch after the data is already committed.
+    Both sides convert at the SAME official dated FRED rate, so they must agree
+    to the cent and any delta is a real defect (a position row written at a
+    different rate, a partial write, a stale snapshot row). There is no exempt
+    date range: the legacy Jan-2026 rows were rebased onto their positions by
+    `python -m source.recon --rebuild-snapshot-totals`, so every stored date is
+    now accountable.
+
+    It does not raise: a warning in the nightly log is the signal, and raising
+    would abort the batch after the data is already committed.
     """
-    if date_str <= SGD_CONSISTENCY_EXEMPT_ON_OR_BEFORE:
-        print(f"Consistency check skipped for {date_str} (legacy date, known-bad).")
-        return
     pos = db.read_db(
-        "SELECT SUM(Market_Value_SGD) AS sgd_sum FROM positions "
+        "SELECT SUM(Market_Value_SGD) AS sgd_sum, COUNT(*) AS n_rows FROM positions "
         f"WHERE date = '{date_str}'")
     snap = db.read_db(
-        "SELECT stocks, options FROM portfolio_snapshots "
+        "SELECT stocks, options, cash, total_assets FROM portfolio_snapshots "
         f"WHERE date = '{date_str}'")
-    if pos.empty or snap.empty or pd.isna(pos.iloc[0]["sgd_sum"]):
+    # An empty positions frame would make SUM() NULL and the comparison would
+    # silently pass on `delta = 0.0 - snap_sum` rounding; require real rows.
+    if pos.empty or snap.empty or pd.isna(pos.iloc[0]["sgd_sum"]) or not int(pos.iloc[0]["n_rows"]):
         print(f"WARNING: no SGD-valued positions for {date_str}; consistency check skipped.")
         return
     sgd_sum = round(float(pos.iloc[0]["sgd_sum"]), 2)
     snap_sum = round(float(snap.iloc[0]["stocks"]) + float(snap.iloc[0]["options"]), 2)
+    cash = round(float(snap.iloc[0]["cash"]), 2)
+    total = round(float(snap.iloc[0]["total_assets"]), 2)
     delta = round(sgd_sum - snap_sum, 2)
-    if abs(delta) > 0.01:
+    bridge = round(total - snap_sum - cash, 2)
+    if abs(delta) > 0.01 or abs(bridge) > 0.01:
         print(
-            f"WARNING: {date_str} SUM(Market_Value_SGD) = {sgd_sum:,.2f} but "
-            f"snapshot stocks+options = {snap_sum:,.2f} (delta {delta:+.2f}). "
-            "The snapshot totals use the batch's intraday FX; the SGD columns "
-            "use the official dated FRED rate -- a small spread is expected, "
-            "a large one means a position or rate is wrong."
+            f"WARNING: {date_str} does not reconcile. "
+            f"SUM(Market_Value_SGD) = {sgd_sum:,.2f} vs snapshot stocks+options "
+            f"= {snap_sum:,.2f} (delta {delta:+.2f}); total_assets {total:,.2f} "
+            f"vs stocks+options+cash {snap_sum + cash:,.2f} (bridge {bridge:+.2f}). "
+            "A non-zero delta is a position row at a different rate or a partial "
+            "write; a non-zero bridge is a snapshot total that disagrees with its "
+            "own components. Rebase with "
+            "`python -m source.recon --rebuild-snapshot-totals`."
         )
     else:
         print(
