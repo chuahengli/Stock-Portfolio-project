@@ -54,12 +54,18 @@ def plot_asset_allocation(df: pd.DataFrame):
                     font=dict(
                             size=14
                             ),
+                    # The legend used to float at x=0.9 INSIDE the plot: in the
+                    # real ~250px column it sat on the cash bar and its
+                    # '$23,205.64' label (measured 103x15px overlap). Anchored
+                    # below the plot it can never touch the bars, at any width;
+                    # the enlarged bottom margin is its reserved space.
+                    margin=dict(b=140),
                     legend_title_text="Asset Breakdown",
                     legend={
-                                'yanchor':"top",
-                                'y':0.99,
+                                'yanchor': "top",
+                                'y': -0.06,
                                 'xanchor': "left",
-                                'x': 0.9,
+                                'x': 0,
                                 'font': {
                                         'size': 14
                                         },
@@ -315,16 +321,23 @@ def plt_performance_comparison(percent_df: pd.DataFrame):
         template='plotly_dark',
         height=400,
         hovermode="x unified", # Best for comparing multiple lines
+        # Nine "Name: +x.xx%" legend entries are ~130-200px wide each: in the
+        # real ~500px column a horizontal legend above the plot wraps into a
+        # 9-row column (~201px) -- taller than plotly's default maxheight
+        # (0.5*height = 200px), which flips it into scroll mode and squashes
+        # the plot to ~106px (measured). Below the plot, with maxheight
+        # covering the full column, the wrapped rows can never sit on the
+        # data at any column width.
         legend=dict(
             orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="center",
-            x=0.5,
-            entrywidth=0,
-            entrywidthmode='pixels',
+            yanchor="top",
+            y=-0.18,
+            xanchor="left",
+            x=0,
+            maxheight=260,
             font = dict(size=14)
         ),
+        margin=dict(t=40, b=150),
         hoverlabel=dict(
             bgcolor="rgba(30, 30, 30, 0.8)", # Semi-transparent dark background
             font_size=14
@@ -501,13 +514,22 @@ def plot_portfolio_characteristics(pos_df: pd.DataFrame):
 
     fig = make_subplots(
         rows=2, cols=2,
+        # Market Cap spans the full second row: a None cell leaves a blank
+        # quadrant (verified: zero text nodes rendered there) that reads as a
+        # broken pane next to the 'No data' annotations used for empty groups.
         specs=[[{'type': 'bar'}, {'type': 'bar'}],
-               [{'type': 'bar'}, None]],
+               [{'type': 'bar', 'colspan': 2}, None]],
         subplot_titles=("Sector", "Geography", "Market Cap"),
+        # The default 0.1 gap is ~82px at the real render width: the left
+        # pane's outside value label ('9.61%', 47px measured) plus the right
+        # pane's longest y tick ('United States', 96px measured) need ~143px,
+        # and at 0.1 they collide (measured 47x11.8px text-on-text overlap).
+        horizontal_spacing=0.18,
     )
     groups = [
         (1, 1, sector_df, 'Sector', 'Sector'),
         (1, 2, geo_df, 'Country', 'Geography'),
+        # Row 2 spans both columns (the subplot is still the 3rd axis pair).
         (2, 1, mc_df, 'Market_Cap_Cat', 'Market Cap'),
     ]
     for r, c, g, col, name in groups:
@@ -515,18 +537,38 @@ def plot_portfolio_characteristics(pos_df: pd.DataFrame):
             go.Bar(
                 x=g['Sort_Val'], y=g[col], orientation='h',
                 text=[f"{v:.2f}%" for v in g['Sort_Val']],
-                textposition='outside', cliponaxis=False, name=name,
+                # 'outside' labels on the longest bar overhang the pane edge and
+                # land on the next pane's y ticks (measured: '9.61%' colliding
+                # with 'United States'). 'auto' keeps labels inside wide bars
+                # (charcoal on gold) and only small bars spill a little, well
+                # within the pane.
+                textposition='auto',
+                insidetextfont=dict(color='#121214'),
+                cliponaxis=False, name=name,
                 marker=dict(color='#D4AF37'),
             ), row=r, col=c,
         )
     fig.update_layout(
         template='plotly_dark', showlegend=False, font=dict(size=14),
-        height=800, bargap=0.2, margin=dict(l=150), hovermode=False,
+        height=800, bargap=0.2, hovermode=False,
+        # automargin (not a fixed l=150) sizes each pane's left edge from its
+        # actual tick labels -- the tick column and the bar pane then never
+        # collide no matter how long a sector/country name is.
+        margin=dict(l=20, r=20, t=80, b=40),
         paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
     )
     for r, c, g, _, name in groups:
         top = float(g['Sort_Val'].max()) if len(g) and pd.notna(g['Sort_Val'].max()) else 0.0
-        fig.update_xaxes(range=[0, top * 1.2 if top > 0 else 1], row=r, col=c)
+        if top > 0:
+            # Headroom derived from the widest label this pane actually draws
+            # ('{top:.2f}%', ~8px per char at font 14) instead of a flat 1.2x:
+            # a 5-char label gets 1.30x, a 9-char one 1.54x, so the widest
+            # 'auto' text always fits between the top bar and the pane edge.
+            widest_chars = len(f"{top:.2f}%")
+            pad = 1 + max(0.15, 0.06 * widest_chars)
+            fig.update_xaxes(range=[0, top * pad], row=r, col=c)
+        else:
+            fig.update_xaxes(range=[0, 1], row=r, col=c)
         if g.empty:
             axis_num = {(1, 1): 1, (1, 2): 2, (2, 1): 3}[(r, c)]
             try:
@@ -543,9 +585,13 @@ def plot_portfolio_characteristics(pos_df: pd.DataFrame):
 
 
 def trade_ledger():
-    """Chronological buy/sell audit ledger from the `transactions` table."""
+    """Chronological buy/sell audit ledger from the `transactions` table.
+
+    Order_ID leads the SELECT so each rendered row stays auditable against
+    the broker order it came from.
+    """
     query = (
-        "SELECT date_time, Symbol, Name, Market, Buy_Sell, Quantity, "
+        "SELECT Order_ID, date_time, Symbol, Name, Market, Buy_Sell, Quantity, "
         "Fill_Price, Multiplier, Gross_Amount, Currency "
         "FROM transactions ORDER BY date_time DESC"
     )
@@ -553,19 +599,72 @@ def trade_ledger():
     return df
 
 
-def ledger_summary(market: str = None):
-    """Per-symbol net realised cash flow (SELL proceeds - BUY cost), an audit proxy
-    for realised P/L. Optionally restricted to a single market."""
+def realised_pnl_view():
+    """Lot-level FIFO realised P&L rows, newest exits first. Read-only.
+
+    One row per matched lot (or per uncovered sell remainder); source is
+    'fifo' (matched against log BUYs), 'avg_cost' (priced at the broker's
+    average cost because the opening BUY predates the order log), or
+    'basis_unknown' (no basis could be established -- realised_pnl NULL).
+    """
     query = (
-        "SELECT Symbol, Market, Currency, SUM(Gross_Amount) AS Net_Cash_Flow "
+        "SELECT entry_date, exit_date, Symbol, Market, Currency, quantity, "
+        "entry_price, exit_price, multiplier, realised_pnl, realised_pnl_sgd, "
+        "source, exit_order_id "
+        "FROM realised_pnl_table ORDER BY exit_date DESC, Symbol, entry_date"
+    )
+    try:
+        return db.read_db(query)
+    except Exception:
+        return pd.DataFrame()
+
+
+def realised_pnl_by_symbol():
+    """Realised P&L summed per Symbol/Market/Currency. Read-only.
+
+    Currency groups stay SEPARATE -- never summed across currencies.
+    basis_unknown rows carry a NULL realised_pnl and are excluded from the
+    sums rather than silently zero-filled.
+    """
+    query = (
+        "SELECT Symbol, Market, Currency, "
+        "SUM(realised_pnl) AS realised_pnl, "
+        "SUM(realised_pnl_sgd) AS realised_pnl_sgd, "
+        "COUNT(*) AS lot_rows, "
+        "SUM(CASE WHEN source = 'basis_unknown' THEN 1 ELSE 0 END) AS basis_unknown_rows "
+        "FROM realised_pnl_table "
+        "GROUP BY Symbol, Market, Currency "
+        "ORDER BY realised_pnl"
+    )
+    try:
+        df = db.read_db(query)
+    except Exception:
+        return pd.DataFrame()
+    if not df.empty:
+        df["realised_pnl"] = df["realised_pnl"].round(2)
+        df["realised_pnl_sgd"] = df["realised_pnl_sgd"].round(2)
+    return df
+
+
+def ledger_summary(market: str = None):
+    """Per-symbol net CASH FLOW in the as-traded currency (SELL - BUY), grouped
+    by Symbol/Market/Currency. Optionally restricted to a single market.
+
+    This is cash movement, not P&L: a negative Net_Cash_Flow_Native means cash
+    has gone OUT so far (you bought and have not sold yet, or sold for less
+    than you paid in) -- for a still-open position that is the expected sign,
+    not a loss. Read it alongside the position's market value.
+    """
+    query = (
+        "SELECT Symbol, Market, Currency, SUM(Gross_Amount) AS Net_Cash_Flow_Native "
         "FROM transactions"
     )
     if market:
         query += f" WHERE Market = '{market}'"
-    query += " GROUP BY Symbol, Market, Currency ORDER BY Net_Cash_Flow"
+    query += " GROUP BY Symbol, Market, Currency ORDER BY Net_Cash_Flow_Native"
     df = db.read_db(query)
     if not df.empty:
-        df["Net_Cash_Flow"] = df["Net_Cash_Flow"].round(2)
+        df["Net_Cash_Flow_Native"] = df["Net_Cash_Flow_Native"].round(2)
     return df
 
 

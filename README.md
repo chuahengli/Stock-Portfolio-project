@@ -15,10 +15,10 @@ report.
 | **Daily tracking** | Snapshot of total assets, equity, options and cash, written once per run |
 | **Time-weighted return** | NAV/unit unitisation anchored to the first recorded snapshot, so deposits don't flatter performance |
 | **Cash-flow classification** | Each flow labelled external capital (deposit/withdrawal), investment income (dividend/coupon/tax), or internal (FX, fund subscription) |
-| **Multi-currency** | Positions in USD and SGD, converted to one base currency for reporting |
-| **Trade ledger** | Every fill recorded with sign convention and the options ×100 multiplier applied |
+| **Multi-currency** | Daily USD/SGD rates stored in an `fx_rate` table (FRED `DEXSIUS`, the Federal Reserve noon rate — no API key). Every SGD figure is converted at the snapshot date's rate, so each stored value is reproducible from (value, currency, date) |
+| **Trade ledger** | Every fill recorded with sign convention and the options ×100 multiplier applied. Venue is where a symbol lists, currency is what it trades in (e.g. NS8U is Singapore-listed but USD-traded); amounts stay as-traded and are never summed across currencies |
 | **Options aware** | OCC-style contract symbols parsed for underlying, expiry and strike |
-| **Streamlit dashboard** | Four tabs: **Overview** (asset trend, return vs benchmark, sector/country/market-cap breakdown, dividend income), **Positions** (live holdings with P/L), **P/L Analysis** (net P/L by market, stock vs option), **Trade Ledger** (every fill) |
+| **Streamlit dashboard** | Five tabs: **Overview** (asset trend, return vs benchmark, sector/country/market-cap breakdown, dividend income), **Positions** (live holdings with P/L), **P/L Analysis** (net P/L by market, stock vs option), **Realised P&L** (FIFO lot matching per currency and symbol), **Trade Ledger** (every fill, one cash-flow total per currency) |
 | **Power BI report** | Three pages: **Overview** (allocation, portfolio vs benchmark growth), **Risks** (volatility, drawdown, Beta, Sharpe, Sortino, VaR, Expected Shortfall, correlation heatmap), **Trades** (ledger and cash-flow matrix), all period-filterable |
 
 ## Architecture
@@ -137,14 +137,15 @@ If one is ever orphaned, kill it with `taskkill /IM OpenD.exe /F`.
 ## Running after that
 
 Later runs fetch the last 30 days (extended if the machine was off longer).
-Use either mode independently; neither requires the other to be running:
+The dashboard refreshes itself: its cached data (10-second live tick, 5-minute
+cache TTL) is keyed to the latest batch date, so a new batch's rows appear
+without a click or reload. There is no refresh button and no sidebar —
+`main.py` is the only writer of record; the dashboard is read-only.
 
-- **Option A — From the dashboard:** Click **Refresh from broker** in the Streamlit
-  sidebar. It runs `main.py` as a subprocess and reloads the page.
-- **Option B — Scheduled batch (no dashboard needed):** Copy `run_daily.example.bat` to
-  `run_daily.bat`, replace `<PROJECT_DIR>` with your repo path, and schedule it in
-  Windows Task Scheduler under your Windows user account. It updates SQLite, refreshes
-  `powerbi/export/*.csv`, and logs to `logs/daily_log.txt` (auto-rotated at 10 MB).
+**Scheduled batch:** Copy `run_daily.example.bat` to
+`run_daily.bat`, replace `<PROJECT_DIR>` with your repo path, and schedule it in
+Windows Task Scheduler under your Windows user account. It updates SQLite, refreshes
+`powerbi/export/*.csv`, and logs to `logs/daily_log.txt` (auto-rotated at 10 MB).
 
 ## Project structure
 
@@ -156,6 +157,7 @@ Use either mode independently; neither requires the other to be running:
 ├── source/
 │   ├── moomoo_api.py         # OpenD process lifecycle and broker queries
 │   ├── cleanup.py            # API DataFrame cleaning and cash-flow classification
+│   ├── fx.py                 # Dated USD/SGD rates: FRED history, rate_on(date)
 │   ├── db.py                 # SQLite schema, upserts, NAV/unit TWR, price history
 │   ├── dashboard.py          # Plotly figures and table formatting
 │   ├── live.py               # 10s moomoo quote poller (live_* tables only)
@@ -182,17 +184,21 @@ Generated at runtime (gitignored): `db/`, `logs/`, `powerbi/export/`,
 | Table | Grain | Role |
 | --- | --- | --- |
 | `portfolio_snapshots` | one row per run | Source: total assets, stocks, options, cash, NAV, units |
-| `positions` | symbol × date | Source: quantity, cost, market value, unrealised P/L |
+| `positions` | symbol × date | Source: quantity, cost, market value, unrealised P/L, plus SGD-converted market value and P/L at the snapshot date's rate |
 | `historical_orders` | order | Source: raw fills |
 | `cashflow` | cash-flow entry | Source: classified deposits, dividends, taxes |
+| `fx_rate` | date × currency pair | Source: daily USD/SGD noon rate, FRED `DEXSIUS` |
 | `transactions` | order | Derived: sign-conventioned, multiplier-aware ledger |
 | `net_p_l` | date × symbol × market × currency | Derived: realised and unrealised P/L |
+| `realised_pnl_table` | matched lot | Derived: FIFO lot matching — entry/exit dates and prices, realised P/L per lot; uncovered sells priced at broker average cost or left P/L-NULL |
 | `benchmark_history` | date × index | Source: daily closes for 8 benchmark indices |
 | `symbol_price_history` | date × symbol | Source: daily closes for every equity ever held |
 | `app_meta` | key | Internal: state flags (e.g. `last_symbol_prices_update`) |
 
-`Source` tables store broker and Yahoo Finance history; `Derived` tables are rebuilt on
-every run.
+`Source` tables store broker, Yahoo Finance and FRED history; `Derived` tables are
+rebuilt on every run. They can also be rebuilt without a full batch:
+`python -m source.db --rebuild-net-p-l`, `--rebuild-realised-pnl`,
+`--backfill-positions-sgd`.
 
 ## How to run the tests
 
@@ -200,9 +206,9 @@ every run.
 pipenv run python -m pytest tests/ -q
 ```
 
-49 pure-logic tests (~20 seconds, no database, network, or broker account required):
+91 pure-logic tests (~20 seconds, no database, network, or broker account required):
 cash-flow classification, TWR unitisation, order handling, option multipliers,
-trade-ledger sign conventions, and shutdown cleanup.
+trade-ledger sign conventions, FX rate lookup, FIFO realised P/L, and shutdown cleanup.
 
 ## Known limitations
 
@@ -213,7 +219,7 @@ trade-ledger sign conventions, and shutdown cleanup.
   and a one-time manual device login are required before automated runs work.
 - **Single account, Moomoo SG / SGD base:** `security_firm="FUTUSG"` and SGD conversion
   are the defaults; other regions or base currencies require changing
-  `source/moomoo_api.py` and the conversion target.
+  `source/moomoo_api.py` and `source/fx.py` (the stored rate history is USD/SGD only).
 - **Broker history depth:** Order history may not reach as far back as cash-flow
   history, so early realised P/L can be incomplete.
 - **Local file storage:** Single-user SQLite file on disk with no cloud sync or hosting.

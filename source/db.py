@@ -1,5 +1,4 @@
 """SQLite schema, upserts, NAV/unit maths, and price-history refresh."""
-from source.cleanup import convert_currency,get_exchange_rate
 from config import settings 
 
 import sqlite3
@@ -7,6 +6,7 @@ import pandas as pd
 from datetime import datetime, date
 import re
 import uuid
+from collections import defaultdict, deque
 from contextlib import contextmanager
 import yfinance as yf
 import functools
@@ -124,6 +124,19 @@ def init_db():
     )
     """
 
+    # Dated FX observation layer, written by source.fx (FRED DEXSIUS):
+    # one row per (Date, Pair). A historical daily rate never changes, so
+    # every stored SGD value is recomputable from (value, currency, date).
+    fx_rate_table = """
+    CREATE TABLE IF NOT EXISTS fx_rate (
+        Date TEXT NOT NULL,
+        Pair TEXT NOT NULL,
+        Rate NUMERIC NOT NULL,
+        Source TEXT NOT NULL,
+        PRIMARY KEY (Date, Pair)
+    )
+    """
+
     benchmark_history_table = """
     CREATE TABLE IF NOT EXISTS benchmark_history (
         Date TEXT,
@@ -198,6 +211,30 @@ def init_db():
         as_of TEXT
     )
     """
+    # FIFO cost-basis realised P&L, one row per matched lot (or one per
+    # uncovered sell remainder). The id is a SYNTHETIC autoincrement: one
+    # exit order can produce several rows (a sell matching several lots),
+    # and the same day can contain two separate BUY lots at different
+    # prices, so a business key like (Symbol, entry_date, exit_date) is NOT
+    # unique -- a monotonic lot index is the only stable row identity.
+    realised_pnl_table = """
+    CREATE TABLE IF NOT EXISTS realised_pnl_table (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry_date TEXT,
+        exit_date TEXT,
+        Symbol TEXT,
+        Market TEXT,
+        Currency TEXT,
+        quantity NUMERIC,
+        entry_price NUMERIC,
+        exit_price NUMERIC,
+        multiplier INTEGER,
+        realised_pnl NUMERIC,
+        realised_pnl_sgd NUMERIC,
+        source TEXT,
+        exit_order_id TEXT
+    )
+    """
 
     with db_contextmanager() as conn:
         cursor = conn.cursor()
@@ -213,6 +250,9 @@ def init_db():
         cursor.execute(live_account_table)
         cursor.execute(live_quotes_table)
         cursor.execute(app_meta_table)
+        cursor.execute(fx_rate_table)
+        cursor.execute(realised_pnl_table)
+        _ensure_positions_sgd_columns(conn)
         _ensure_cashflow_income_column(conn)
         _migrate_net_p_l(conn)
 
@@ -272,6 +312,11 @@ def net_cashflow(start_date_exclusive: str, end_date: str):
     calc_nav_units passes (previous snapshot date, today) so flows that landed on
     days without a snapshot (weekends, batch outages) are included. Flows on the
     start date are excluded because they were already counted in that snapshot's units.
+
+    Each row converts at the OFFICIAL dated FRED rate for its own Date
+    (value_in_sgd), not the intraday yfinance quote: NAV and units are then
+    recomputable from stored data instead of depending on whichever minute the
+    batch happened to run.
     """
     query = (
         f"SELECT cashflow_id, Date, Currency, Amount FROM cashflow "
@@ -280,7 +325,10 @@ def net_cashflow(start_date_exclusive: str, end_date: str):
     )
     cf_df = read_db(query)
     if not cf_df.empty:
-        cf_df['Amount'] = cf_df.apply(lambda x: convert_currency(x['Amount'], x['Currency'], 'SGD'), axis=1)
+        cf_df['Amount'] = [
+            value_in_sgd(a, c, d) if pd.notna(a) else 0.0
+            for a, c, d in zip(cf_df['Amount'], cf_df['Currency'], cf_df['Date'])
+        ]
         return float(cf_df['Amount'].sum())
     return 0.0
 
@@ -506,6 +554,57 @@ def rebuild_net_p_l(dates=None):
     print(f"Rebuilt net_p_l: {len(dates)} dates, {len(all_rows)} rows written.")
 
 
+def rebuild_realised_pnl(orders_df=None):
+    """Rebuild the FULL realised_pnl_table from the order log (derived data).
+
+    A full-table rebuild is correct here: unlike net_p_l, this table has no
+    per-date snapshot domain -- one row per FIFO lot match spanning an entry
+    and an exit -- so there is no `dates` subset argument and no
+    partial-delete trap. The DELETE is the whole table; rows are recomputed
+    inside ONE db_contextmanager() block (commit on success, roll back and
+    re-raise on failure), the same full-rebuild pattern as
+    rebuild_net_p_l. main.py is the only writer; this runs in its batch or
+    via `python -m source.db --rebuild-realised-pnl`.
+
+    realised_pnl_sgd is db.value_in_sgd(realised_pnl, Currency, exit_date)
+    (dated FRED rate) and stays NULL whenever realised_pnl is NULL
+    (basis_unknown rows). Fallback basis for sells not covered by log BUYs
+    is the broker's average cost: latest non-null positions.Diluted_Cost
+    per symbol (avg_cost), or basis_unknown when no cost exists.
+    """
+    if orders_df is None:
+        orders_df = historical_orders_data()
+    lots = build_realised_pnl(orders_df, cost_lookup=_fallback_cost_lookup)
+
+    lots = lots.copy()
+    lots["realised_pnl_sgd"] = [
+        (value_in_sgd(p, c, d) if pd.notna(p) else None)
+        for p, c, d in zip(lots["realised_pnl"], lots["Currency"], lots["exit_date"])
+    ]
+
+    write_cols = ["entry_date", "exit_date", "Symbol", "Market", "Currency",
+                  "quantity", "entry_price", "exit_price", "multiplier",
+                  "realised_pnl", "realised_pnl_sgd", "source", "order_id_exit"]
+    payload = [tuple(r) for r in lots[write_cols].itertuples(index=False, name=None)]
+
+    with db_contextmanager() as conn:
+        conn.execute("DELETE FROM realised_pnl_table")
+        if payload:
+            conn.executemany(
+                "INSERT OR REPLACE INTO realised_pnl_table "
+                "(entry_date, exit_date, Symbol, Market, Currency, quantity, "
+                "entry_price, exit_price, multiplier, realised_pnl, "
+                "realised_pnl_sgd, source, exit_order_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                payload,
+            )
+    n_fifo = int((lots["source"] == "fifo").sum()) if not lots.empty else 0
+    n_avg = int((lots["source"] == "avg_cost").sum()) if not lots.empty else 0
+    n_unk = int((lots["source"] == "basis_unknown").sum()) if not lots.empty else 0
+    print(f"Rebuilt realised_pnl_table: {len(lots)} rows "
+          f"(fifo {n_fifo}, avg_cost {n_avg}, basis_unknown {n_unk}).")
+
+
 def get_latest_db_date(today_date: datetime = None):
     """Latest snapshot date in portfolio_snapshots as a datetime, or None if empty."""
     query = "SELECT date FROM portfolio_snapshots ORDER BY date DESC LIMIT 1"
@@ -654,6 +753,25 @@ def _ensure_cashflow_income_column(conn):
         print("Migrated: added is_income column to cashflow table.")
 
 
+def _ensure_positions_sgd_columns(conn):
+    """Add the per-row SGD value columns to an existing positions table.
+
+    Idempotent schema migration: thousands of rows already exist, so the
+    columns are added with ALTER TABLE only when PRAGMA table_info shows
+    them absent -- never by recreating the table. Called from init_db(), so
+    it runs before any insert. Existing rows stay NULL until
+    backfill_positions_sgd() (which the nightly update_db also invokes)
+    computes them.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(positions)")]
+    if "Market_Value_SGD" not in cols:
+        conn.execute("ALTER TABLE positions ADD COLUMN Market_Value_SGD NUMERIC")
+        print("Migrated: added Market_Value_SGD column to positions table.")
+    if "P_L_SGD" not in cols:
+        conn.execute("ALTER TABLE positions ADD COLUMN P_L_SGD NUMERIC")
+        print("Migrated: added P_L_SGD column to positions table.")
+
+
 def reclassify_cashflow():
     """Recompute is_external / is_income for ALL existing cashflow rows using the
     current classification rules in cleanup.classify_cashflow.
@@ -691,13 +809,24 @@ def income_by_date(to_currency: str = "SGD"):
 
     Returns a DataFrame with columns [Date, Amount, Cumulative]. Amount is net income
     (dividends in, minus withholding tax / fees). Cumulative is the running total.
+
+    Each row converts at the OFFICIAL dated FRED rate for its own Date, the same
+    rate the batch stamps into the positions SGD columns -- the chart therefore
+    reconciles with them instead of drifting with an intraday quote. Only USD/SGD
+    exists here (value_in_sgd raises for anything else); pass to_currency="SGD".
     """
+    if str(to_currency).strip().upper() != "SGD":
+        raise ValueError(
+            f"income_by_date only converts to SGD (got {to_currency!r}); "
+            "the dated FX layer covers USD/SGD only"
+        )
     df = read_db("SELECT Date, Currency, Amount FROM cashflow WHERE is_income = 1")
     if df.empty:
         return pd.DataFrame(columns=["Date", "Amount", "Cumulative"])
-    df["Amount"] = df.apply(
-        lambda x: convert_currency(x["Amount"], x["Currency"], to_currency), axis=1
-    )
+    df["Amount"] = [
+        value_in_sgd(a, c, d) if pd.notna(a) else 0.0
+        for a, c, d in zip(df["Amount"], df["Currency"], df["Date"])
+    ]
     df = df.groupby("Date")["Amount"].sum().reset_index().sort_values("Date").reset_index(drop=True)
     df["Cumulative"] = df["Amount"].cumsum().round(2)
     return df
@@ -782,6 +911,137 @@ def sync_transactions():
 
 
 # ---------------------------------------------------------------------------
+# FIFO cost-basis realised P&L (derived, rebuilt; main.py is the only writer)
+# ---------------------------------------------------------------------------
+
+BUY_SIDES = {"BUY", "BUY_BACK"}
+SELL_SIDES = {"SELL", "SELL_SHORT"}
+
+REALISED_PNL_COLUMNS = [
+    "Symbol", "Market", "Currency", "entry_date", "exit_date",
+    "quantity", "entry_price", "exit_price", "multiplier",
+    "realised_pnl", "source", "order_id_exit",
+]
+
+
+def _fallback_cost_lookup(symbol):
+    """Default cost_lookup: latest non-null positions.Diluted_Cost, or None.
+
+    Diluted_Cost is the broker's average cost per share/contract, so the
+    latest non-null row per symbol is the right fallback basis for
+    inventory whose opening BUY predates the order log. Read-only.
+    """
+    try:
+        with db_contextmanager() as conn:
+            row = conn.execute(
+                "SELECT Diluted_Cost FROM positions "
+                "WHERE Symbol = ? AND Diluted_Cost IS NOT NULL "
+                "ORDER BY date DESC LIMIT 1",
+                (str(symbol),)).fetchone()
+    except sqlite3.OperationalError:
+        return None  # positions table missing entirely (fresh database)
+    if row is None or row[0] is None:
+        return None
+    return float(row[0])
+
+
+def build_realised_pnl(orders_df, cost_lookup=None):
+    """FIFO cost-basis realised P&L from a historical_orders frame. PURE:
+    no DB read/write; `cost_lookup(symbol) -> float | None` supplies the
+    broker's average cost for pre-log inventory.
+
+    Every BUY-family row (BUY, BUY_BACK) with qty > 0 and price > 0 opens a
+    lot [qty_remaining, entry_price, entry_date] on a per-symbol FIFO deque.
+    Every SELL-family row (SELL, SELL_SHORT) consumes lots oldest-first and
+    emits ONE row per matched lot: realised_pnl = (exit - entry) * qty *
+    multiplier, multiplier from option_multiplier (x100 for options).
+
+    A sell not fully covered by log BUYs is NEVER dropped and its basis is
+    NEVER silently zero-filled: the remaining quantity emits ONE row priced
+    at the broker's average cost via cost_lookup (source='avg_cost'), or
+    source='basis_unknown' with a NULL realised_pnl when no cost exists.
+
+    Orders are processed in (date_time, Order_ID) order -- the same sort the
+    reference replay uses. Rows arrive in that chronological order.
+
+    An empty frame returns an empty frame with the column contract intact;
+    the guard runs BEFORE any .apply(axis=1) because pandas calls the row
+    helper once with a dummy all-NaN row on empty frames.
+    """
+    if orders_df is None or orders_df.empty:
+        return pd.DataFrame(columns=REALISED_PNL_COLUMNS)
+
+    orders = orders_df.copy()
+    orders["date_time"] = orders["date_time"].astype(str)
+    orders = orders.sort_values(by=["date_time", "Order_ID"], kind="stable")
+    orders = orders.reset_index(drop=True)
+
+    # Row access by position, never .apply(axis=1): an apply call would also
+    # invoke the row helper once on the empty frame's dummy NaN row.
+    sym_col = orders["Symbol"].tolist()
+    mkt_col = orders["Market"].tolist()
+    ccy_col = orders["Currency"].tolist()
+    side_col = [str(s).strip().upper() for s in orders["Buy_Sell"].tolist()]
+    qty_col = [float(q or 0) for q in orders["Quantity"].tolist()]
+    price_col = [float(p or 0) for p in orders["Current_Price"].tolist()]
+    day_col = [d[:10] for d in orders["date_time"].tolist()]
+    oid_col = orders["Order_ID"].tolist()
+
+    book = defaultdict(deque)
+    rows = []
+
+    for i in range(len(orders)):
+        sym = str(sym_col[i])
+        side = side_col[i]
+        qty = qty_col[i]
+        price = price_col[i]
+        day = day_col[i]
+        mult = option_multiplier(sym)
+
+        if side in BUY_SIDES:
+            if qty > 0 and price > 0:
+                book[sym].append([qty, price, day])
+        elif side in SELL_SIDES:
+            need = qty
+            while need > 1e-12 and book[sym]:
+                lot = book[sym][0]
+                take = min(need, lot[0])
+                pnl = round((price - lot[1]) * take * mult, 2)
+                rows.append({
+                    "Symbol": sym, "Market": mkt_col[i], "Currency": ccy_col[i],
+                    "entry_date": lot[2], "exit_date": day,
+                    "quantity": take, "entry_price": lot[1], "exit_price": price,
+                    "multiplier": mult, "realised_pnl": pnl,
+                    "source": "fifo", "order_id_exit": oid_col[i],
+                })
+                lot[0] -= take
+                need -= take
+                if lot[0] <= 1e-12:
+                    book[sym].popleft()
+            if need > 1e-9:
+                avg_cost = cost_lookup(sym) if cost_lookup is not None else None
+                if avg_cost is not None:
+                    rows.append({
+                        "Symbol": sym, "Market": mkt_col[i], "Currency": ccy_col[i],
+                        "entry_date": "", "exit_date": day,
+                        "quantity": need, "entry_price": float(avg_cost),
+                        "exit_price": price, "multiplier": mult,
+                        "realised_pnl": round((price - float(avg_cost)) * need * mult, 2),
+                        "source": "avg_cost", "order_id_exit": oid_col[i],
+                    })
+                else:
+                    rows.append({
+                        "Symbol": sym, "Market": mkt_col[i], "Currency": ccy_col[i],
+                        "entry_date": "", "exit_date": day,
+                        "quantity": need, "entry_price": None, "exit_price": price,
+                        "multiplier": mult, "realised_pnl": None,
+                        "source": "basis_unknown", "order_id_exit": oid_col[i],
+                    })
+
+    return pd.DataFrame(rows, columns=REALISED_PNL_COLUMNS)
+
+
+# ---------------------------------------------------------------------------
 # symbol_meta: static classification, written by the batch, read by the dashboard
 # ---------------------------------------------------------------------------
 
@@ -835,6 +1095,80 @@ def convert_currency_cached(value, from_ccy: str, to_ccy: str = "SGD"):
     if rate is None or rate <= 0:
         raise RuntimeError(f"no stored FX rate for {fc}->{tc}; run the batch first")
     return round(float(value) * rate, 2)
+
+
+# ---------------------------------------------------------------------------
+# Dated FX conversion (official FRED DEXSIUS rate via source.fx)
+# ---------------------------------------------------------------------------
+
+def value_in_sgd(value, currency, date_str):
+    """Convert `value` from `currency` into SGD at the OFFICIAL dated rate
+    for `date_str` (FRED DEXSIUS, via fx.rate_on).
+
+    Raises on a missing rate -- a silent 1.0 would corrupt every downstream
+    total. 'SGD' rows return unchanged WITHOUT a rate lookup. A NaN currency
+    stringifies to 'NAN' (3 letters, isalpha!) and is rejected explicitly,
+    the same guard cleanup.get_exchange_rate applies.
+
+    Import direction (stated, no cycle): source.fx imports THIS module at
+    the top level (it needs the connection helpers), so this helper imports
+    source.fx LAZILY inside the function body.
+    """
+    ccy = str(currency).strip().upper() if currency is not None else ""
+    if ccy == "SGD":
+        return round(float(value), 2)
+    if ccy != "USD":
+        raise ValueError(
+            f"invalid currency {currency!r} converting to SGD on {date_str}; "
+            "only USD and SGD exist in this portfolio"
+        )
+    from source import fx  # lazy: fx -> db is the top-level direction
+    rate, _used = fx.rate_on(date_str, "USD/SGD")
+    return round(float(value) * rate, 2)
+
+
+def backfill_positions_sgd(dates=None):
+    """(Re)compute Market_Value_SGD / P_L_SGD on the positions table.
+
+    Default target: every snapshot date whose position rows still have NULL
+    SGD values (legacy pre-migration history). The nightly update_db
+    invokes this, so the live table fills itself on the first batch run
+    after the migration. Passing `dates` ('YYYY-MM-DD' strings) forces a
+    recompute for those dates even where values already exist.
+
+    The SGD columns are DERIVED data -- (value, currency, date) plus the
+    dated FRED rate -- so a recompute is deterministic and idempotent, a
+    full rebuild per date rather than a patch. Rows are read whole and
+    upserted back through insert_dataframe (the canonical writer path).
+    Raises on a missing rate for any date: a data-integrity failure, by
+    design.
+    """
+    if dates is None:
+        df = read_db(
+            "SELECT DISTINCT date FROM positions WHERE Market_Value_SGD IS NULL "
+            "ORDER BY date")
+        dates = [] if df.empty else df["date"].tolist()
+    dates = list(dates)
+    if not dates:
+        print("positions SGD backfill: no dates missing SGD values, nothing to do.")
+        return 0
+    total = 0
+    for date_str in dates:
+        rows = read_db(f"SELECT * FROM positions WHERE date = '{date_str}'")
+        if rows.empty:
+            continue
+        rows["Market_Value_SGD"] = [
+            value_in_sgd(v, c, date_str)
+            for v, c in zip(rows["Market_Value"], rows["Currency"])
+        ]
+        rows["P_L_SGD"] = [
+            value_in_sgd(v, c, date_str)
+            for v, c in zip(rows["P_L"], rows["Currency"])
+        ]
+        insert_dataframe(rows, "positions")
+        total += len(rows)
+    print(f"positions SGD backfill: {len(dates)} date(s), {total} row(s) recomputed.")
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -926,10 +1260,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Portfolio DB maintenance")
     parser.add_argument("--rebuild-net-p-l", action="store_true",
                         help="Recompute net_p_l for every snapshot date")
+    parser.add_argument("--rebuild-realised-pnl", action="store_true",
+                        help="Rebuild realised_pnl_table (FIFO lots) from the order log")
+    parser.add_argument("--backfill-positions-sgd", action="store_true",
+                        help="Recompute Market_Value_SGD/P_L_SGD for snapshot dates still missing them")
     args = parser.parse_args(argv)
     if args.rebuild_net_p_l:
         init_db()
         rebuild_net_p_l()
+        return 0
+    if args.rebuild_realised_pnl:
+        init_db()
+        rebuild_realised_pnl()
+        return 0
+    if args.backfill_positions_sgd:
+        init_db()
+        from source import fx  # lazy: same direction as value_in_sgd
+        fx.ensure_fx_history()
+        backfill_positions_sgd()
         return 0
     parser.print_help()
     return 0

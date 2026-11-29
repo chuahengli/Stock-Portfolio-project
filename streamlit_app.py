@@ -1,34 +1,9 @@
 """Streamlit dashboard. Read-only -- main.py is the only database writer."""
 import streamlit as st
 import pandas as pd
-from datetime import datetime, date, timedelta
-import subprocess
-import sys
-from pathlib import Path
+from datetime import datetime, date
 
 from source import dashboard, db, live
-
-PROJECT_ROOT = Path(__file__).resolve().parent
-
-
-def run_batch_subprocess() -> tuple[bool, str]:
-    """Run main.py as a separate process so the UI never holds a broker session."""
-    try:
-        proc = subprocess.run(
-            [sys.executable, "main.py"],
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
-        ok = proc.returncode == 0
-        tail = (proc.stdout or "")[-2000:] + (proc.stderr or "")[-2000:]
-        return ok, tail
-    except subprocess.TimeoutExpired:
-        return False, "Batch timed out after 900s."
-    except Exception as e:  # pragma: no cover - environment dependent
-        return False, f"Failed to launch batch: {e}"
-
 
 
 
@@ -37,7 +12,6 @@ st.set_page_config(
     page_title="Moomoo Portfolio Tracker",
     layout="wide",
     page_icon="📈",
-    initial_sidebar_state="auto"
 )
     
     
@@ -68,31 +42,21 @@ if live_mode:
 else:
     poller.stop()
 
-# --- Manual refresh: the ONE way the UI can cause a write ---
-with st.sidebar:
-    st.subheader("Data")
-    latest_meta = db.get_meta("last_symbol_prices_update", "never")
-    st.caption(f"Last price update: {latest_meta}")
-    if st.button("Refresh from broker", help="Runs main.py as a separate process, then reloads. Takes ~60s."):
-        with st.spinner("Running the daily batch..."):
-            ok, detail = run_batch_subprocess()
-        if ok:
-            # Drop cached frames so the rerun reads post-batch data, not pre-batch.
-            st.cache_data.clear()
-            st.success("Batch completed. Reloading...")
-            st.rerun()
-        else:
-            st.error("Batch failed. Data was NOT refreshed. See logs/daily_log.txt")
-            with st.expander("Output"):
-                st.code(detail or "(no output)")
+# --- Cached reads: the dashboard never writes; main.py is the sole writer ---
+# past_data holds the batch-owned history (everything before today). The batch
+# runs once or twice a day, so a short TTL keeps a long-lived browser session
+# in sync with a fresh batch without any manual action -- no click, no page
+# reload. The latest batch date is also part of the cache key: the moment a
+# new daily snapshot lands, every cached frame is invalidated immediately,
+# even before the TTL expires.
+PAST_DATA_TTL_SECONDS = 300
 
-    
-
-@st.cache_data(scope = 'session')
-def past_data(today_str: str,table_name: str):
+@st.cache_data(ttl=PAST_DATA_TTL_SECONDS)
+def past_data(today_str: str, latest_batch_date: str, table_name: str):
     with db.db_contextmanager() as conn:
         past_data_df = pd.read_sql_query(f"SELECT * FROM {table_name} WHERE date < ?", conn, params=(today_str,))
     return past_data_df
+
 # cache to store for refresh rate so that any calls to the function use the stored value instead before next run
 @st.cache_data(ttl=refresh_rate)
 def live_data(today_str: str,table_name: str):
@@ -107,8 +71,14 @@ def combined_data(table_name: str):
     elif table_name == 'benchmark_history':
         today_str = datetime.combine(date.today(), datetime.min.time())
         sort_col = 'Date'
-    
-    p_data = past_data(today_str, table_name)
+    else:
+        raise ValueError(f"Unknown table for combined reads: {table_name}")
+
+    # Uncached single-row read; doubles as the cache key for past_data so a
+    # new batch's snapshots appear on the next 10s fragment tick.
+    latest_batch = db.get_latest_db_date()
+    batch_key = latest_batch.strftime('%Y-%m-%d') if latest_batch else "never"
+    p_data = past_data(today_str, batch_key, table_name)
     l_data = live_data(today_str, table_name)
     
     # Filter out empty dataframes to avoid FutureWarning about concatenation with empty/NA entries
@@ -154,10 +124,9 @@ def render_live():
     latest_date = db.get_latest_db_date(datetime.combine(date.today(), datetime.min.time()))
     
     if not latest_date:
-        st.info("No data found in database. Run `python main.py`, or use 'Refresh from broker' in the sidebar.")
+        st.info("No data found in database yet. The nightly batch (main.py) is the writer of record; the dashboard picks its snapshots up automatically once the first run completes.")
         return
     
-    previous_date = latest_date - timedelta(days=1)
     portfolio_snapshots_df = combined_data('portfolio_snapshots')
     benchmark_df = combined_data('benchmark_history')
     # Live layer: when a fresh moomoo quote snapshot exists, overlay it on the
@@ -228,7 +197,9 @@ def render_live():
         col4.metric("Cash Balance", f"${col4_metric:,.2f}", delta=col4_delta)
         col6.metric("Refreshed", current_time)
     # --- Tabs for different views ---
-    overview, positions, p_l_analysis, ledger = st.tabs(["📊 Overview", "📋 Positions", "💰 P/L Analysis", "Trade Ledger"])
+    overview, positions, p_l_analysis, realised_pnl, ledger = st.tabs(
+        ["📊 Overview", "📋 Positions", "💰 P/L Analysis", "Realised P&L", "Trade Ledger"]
+    )
 
     with overview:
         # Get allocation data for the specific date
@@ -371,29 +342,139 @@ def render_live():
             mkt_opts = ["All"] + sorted(ledger_data["Market"].dropna().unique().tolist())
             sel_mkt = st.selectbox("Market", mkt_opts, key="ledger_mkt")
             view = ledger_data if sel_mkt == "All" else ledger_data[ledger_data["Market"] == sel_mkt]
-            total_cf = view["Gross_Amount"].sum()
-            st.metric("Net Realised Cash Flow (as-traded)", f"{total_cf:+,.2f}")
+
+            # Never sum across currencies: one metric per currency present in
+            # the current view, ordered by row count.
+            ccy_counts = view["Currency"].dropna().value_counts()
+            if not ccy_counts.empty:
+                ccy_cols = st.columns(len(ccy_counts))
+                for ccy_col, (ccy, _count) in zip(ccy_cols, ccy_counts.items()):
+                    ccy_total = view.loc[view["Currency"] == ccy, "Gross_Amount"].sum()
+                    ccy_col.metric(f"Net Realised Cash Flow ({ccy})", f"{ccy_total:+,.2f}")
+
+            # Column list is filtered to what the frame actually has, so
+            # concurrent schema additions (e.g. Order_ID) surface automatically
+            # instead of raising a KeyError.
+            ledger_cols = [c for c in [
+                "Order_ID", "date_time", "Symbol", "Name", "Market", "Buy_Sell",
+                "Quantity", "Fill_Price", "Multiplier", "Gross_Amount", "Currency",
+            ] if c in view.columns]
             st.dataframe(
-                view[["date_time", "Symbol", "Name", "Market", "Buy_Sell",
-                      "Quantity", "Fill_Price", "Multiplier", "Gross_Amount", "Currency"]]
-                .reset_index(drop=True),
+                view[ledger_cols].reset_index(drop=True),
                 width='stretch',
                 height=420,
                 column_config={
+                    "Order_ID": "Order",
                     "date_time": "Date/Time",
                     "Buy_Sell": "Side",
-                    "Fill_Price": st.column_config.NumberColumn("Fill Price"),
+                    "Fill_Price": st.column_config.NumberColumn("Fill Price", format="%.2f"),
                     "Multiplier": st.column_config.NumberColumn("Mult"),
-                    "Gross_Amount": st.column_config.NumberColumn("Cash Flow ($)"),
+                    "Gross_Amount": st.column_config.NumberColumn("Cash Flow (as-traded)", format="%+.2f"),
                 },
             )
             st.caption(
                 "Signed Cash Flow: SELL / SELL_SHORT = + (cash in), BUY / BUY_BACK = - (cash out). "
-                "Options use the x100 contract multiplier. Amounts are in the as-traded currency (USD/SGD)."
+                "Options use the x100 contract multiplier. Amounts are always in the instrument's "
+                "own as-traded currency -- see the Currency column: a Singapore-listed stock may "
+                "still trade in USD (e.g. NS8U / HPH Trust USD), so an SG-market row can "
+                "legitimately be USD."
             )
             with st.expander("Net Cash Flow by Symbol"):
                 summary = dashboard.ledger_summary(sel_mkt if sel_mkt != "All" else None)
                 if not summary.empty:
-                    st.dataframe(summary, width='stretch')
+                    # The per-symbol amount column is being renamed concurrently;
+                    # detect it by name instead of hardcoding either variant.
+                    amount_col = next(
+                        (c for c in summary.columns if "cash_flow" in c.lower()), None
+                    )
+                    summary_config = {}
+                    if amount_col is not None:
+                        summary_config[amount_col] = st.column_config.NumberColumn(
+                            "Net Cash Flow (as-traded)", format="%+.2f"
+                        )
+                    st.dataframe(
+                        summary, width='stretch',
+                        column_config=summary_config if summary_config else None,
+                    )
+                else:
+                    st.caption("No rows for this market yet.")
+
+    with realised_pnl:
+        st.subheader("Realised P&L (FIFO cost basis)")
+        lots = dashboard.realised_pnl_view()
+        by_symbol = dashboard.realised_pnl_by_symbol()
+
+        if lots.empty and by_symbol.empty:
+            st.info(
+                "No realised P&L rows yet. The table is rebuilt by the nightly "
+                "batch (main.py), or via `python -m source.db --rebuild-realised-pnl`."
+            )
+        else:
+            # One metric per currency present, generated dynamically from
+            # .unique(): currency groups are never summed across each other.
+            fifo = lots[lots["source"] == "fifo"] if not lots.empty else lots
+            currencies = (
+                [c for c in fifo["Currency"].unique() if pd.notna(c)]
+                if not fifo.empty else []
+            )
+            ccy_cols = st.columns(max(1, len(currencies)))
+            for ccy_col, ccy in zip(ccy_cols, currencies):
+                total = fifo.loc[fifo["Currency"] == ccy, "realised_pnl"].sum()
+                ccy_col.metric(f"Realised P&L ({ccy})", f"{total:+,.2f}")
+
+            st.markdown("##### By symbol")
+            if by_symbol.empty:
+                st.caption("No closed lots recorded yet.")
+            else:
+                st.dataframe(
+                    by_symbol, width='stretch', height=300,
+                    column_config={
+                        "realised_pnl": st.column_config.NumberColumn(
+                            "Realised P&L (as-traded)", format="%+.2f"),
+                        "realised_pnl_sgd": st.column_config.NumberColumn(
+                            "Realised P&L (SGD)", format="%+.2f"),
+                        "lot_rows": st.column_config.NumberColumn("Lot rows", format="%d"),
+                        "basis_unknown_rows": st.column_config.NumberColumn(
+                            "Basis unknown", format="%d"),
+                    },
+                )
+
+            st.markdown("##### Lot-level detail")
+            if lots.empty:
+                st.caption("No lot rows recorded yet.")
+            else:
+                st.dataframe(
+                    lots, width='stretch', height=420,
+                    column_config={
+                        "entry_date": "Entry",
+                        "exit_date": "Exit",
+                        "Symbol": "Symbol",
+                        "Market": "Market",
+                        "Currency": "Currency",
+                        "quantity": st.column_config.NumberColumn(
+                            "Quantity", format="%.2f"),
+                        "entry_price": st.column_config.NumberColumn(
+                            "Entry price", format="%.2f"),
+                        "exit_price": st.column_config.NumberColumn(
+                            "Exit price", format="%.2f"),
+                        "multiplier": st.column_config.NumberColumn(
+                            "Mult", format="%d"),
+                        "realised_pnl": st.column_config.NumberColumn(
+                            "P&L (as-traded)", format="%+.2f"),
+                        "realised_pnl_sgd": st.column_config.NumberColumn(
+                            "P&L (SGD)", format="%+.2f"),
+                        "source": "Source",
+                        "exit_order_id": "Exit order",
+                    },
+                )
+            st.caption(
+                "Cost basis is FIFO against the order log. `avg_cost` rows: the "
+                "opening BUY predates the order log (pre-2024-06-19 history), so "
+                "the lot is valued at the broker's average cost. `basis_unknown` "
+                "rows: no cost basis could be established, so their P&L is left "
+                "blank -- never assumed to be zero. Amounts are always in the "
+                "instrument's own as-traded currency; currency groups are never "
+                "summed together."
+            )
 
 render_live()

@@ -134,14 +134,27 @@ def convert_currency(value, from_currency:str, to_currency:str,current_hour_tag 
     else:
         return None
 
-def update_portfolio_percentage(pos: pd.DataFrame, total_assets: float) -> None:
+def update_portfolio_percentage(pos: pd.DataFrame, total_assets: float, date: str = None) -> None:
+    """Set Portfolio_Percent: each row's SGD market value as a % of total assets.
+
+    With `date`, rows convert at the OFFICIAL dated FRED rate (db.value_in_sgd),
+    the same rate positions_table stamps into Market_Value_SGD, so the STORED
+    percentage agrees with the STORED SGD columns. A percentage computed from a
+    live intraday quote would silently disagree with both on the next load.
+    """
     if total_assets == 0:
         pos['Portfolio_Percent'] = 0.0
     else:
         # Convert each row from its own currency (USD or SGD) to the SGD base.
-        mv_sgd = pos.apply(
-            lambda row: convert_currency(row['Market_Value'], row['Currency'], 'SGD'), axis=1
-        )
+        if date:
+            from source import db
+            mv_sgd = pos.apply(
+                lambda row: db.value_in_sgd(row['Market_Value'], row['Currency'], date), axis=1
+            )
+        else:
+            mv_sgd = pos.apply(
+                lambda row: convert_currency(row['Market_Value'], row['Currency'], 'SGD'), axis=1
+            )
         pos['Portfolio_Percent'] = (mv_sgd / total_assets * 100).round(2)
         pos['Portfolio_Percent'] = pos['Portfolio_Percent'].apply(
             lambda x: f"{x:.2f}%"
@@ -277,16 +290,33 @@ def separate_assets(positions:pd.DataFrame):
 
     return df_stocks, df_options
 
-def sum_of_mv(df:pd.DataFrame):
+def sum_of_mv(df:pd.DataFrame, date:str=None):
+    """Total SGD value of a positions frame.
+
+    With `date`, each row converts at the OFFICIAL dated FRED rate
+    (db.value_in_sgd) -- the same rate positions_table stamps into the
+    Market_Value_SGD columns. That is what makes the snapshot total
+    reproducible and lets it reconcile with SUM(Market_Value_SGD) instead of
+    differing from it by an intraday quote. Without `date`, falls back to the
+    intraday yfinance quote.
+    """
     if df.empty:
         # pandas calls apply(axis=1) once with a dummy all-NaN row on an empty
         # frame, to infer the result dtype. That row would hit the FX path with
         # NaN currencies, so return early rather than invoke the conversion.
         return 0.0
     converted_df = df.loc[:, ['Market_Value', 'Currency']].copy()
-    converted_df['Market_Value'] = converted_df.apply(
-                                lambda row: convert_currency(row['Market_Value'], row['Currency'], 'SGD'), axis=1
-                                )
+    if date:
+        from source import db
+        converted_df['Market_Value'] = converted_df.apply(
+            lambda row: db.value_in_sgd(row['Market_Value'], row['Currency'], date),
+            axis=1,
+        )
+    else:
+        converted_df['Market_Value'] = converted_df.apply(
+            lambda row: convert_currency(row['Market_Value'], row['Currency'], 'SGD'),
+            axis=1,
+        )
     return converted_df['Market_Value'].sum().round(2)
 
 
@@ -301,8 +331,39 @@ def portfolio_snapshot_table(date: str, shares_mv:float, options_mv:float, cash:
     snapshot_df = pd.DataFrame(data)
     return snapshot_df
 def positions_table(positions:pd.DataFrame, date: str):
+    """Add the date key and the per-row SGD columns to the cleaned positions.
+
+    Market_Value_SGD / P_L_SGD convert each row's own-currency value at the
+    OFFICIAL dated rate for `date` (db.value_in_sgd -> fx.rate_on). Every
+    row of a snapshot therefore carries the same dated rate, so the stored
+    values are reproducible from (value, currency, date). A missing rate
+    RAISES: the SGD columns are required data, not best-effort.
+
+    db is imported lazily inside the function: db imports cleanup at
+    module level, so a top-level import here would be a cycle.
+    """
+    from source import db
+
     positions_df = positions.copy()
     positions_df['date'] = date
+    out_cols = list(positions_df.columns) + ['Market_Value_SGD', 'P_L_SGD']
+    if positions_df.empty:
+        # pandas calls apply(axis=1) ONCE with a dummy all-NaN row on an
+        # empty frame (dtype inference) and discards the result; that dummy
+        # would hit the conversion path with a NaN currency. Return the
+        # correctly-shaped empty frame (same column names; dtypes are
+        # irrelevant for a zero-row insert) before any .apply(axis=1).
+        return positions_df.reindex(columns=out_cols)
+    positions_df['Market_Value_SGD'] = positions_df.apply(
+        lambda row: db.value_in_sgd(row['Market_Value'], row['Currency'], date),
+        axis=1,
+    )
+    positions_df['P_L_SGD'] = positions_df.apply(
+        lambda row: db.value_in_sgd(row['P_L'], row['Currency'], date),
+        axis=1,
+    )
+    # Same rate for every row: fx.rate_on memoises (pair, date) per process,
+    # so each row above resolved the one dated rate for this snapshot.
     return positions_df
 
 

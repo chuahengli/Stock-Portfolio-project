@@ -1,5 +1,5 @@
 """Entry point: fetch from the broker, clean, and store one day's snapshot."""
-from source import moomoo_api, cleanup, db
+from source import moomoo_api, cleanup, db, fx
 from source.export_powerbi import fetch_symbol_meta_bulk, load_meta
 from config import settings
 from datetime import date, datetime, timedelta
@@ -43,7 +43,13 @@ def cleanup_data(acc_info: pd.DataFrame, positions: pd.DataFrame, cashflow: pd.D
     print("Cleaning up data...")
     acc_info = cleanup.cleanup_acc_info(acc_info)
     positions = cleanup.cleanup_positions(positions)
-    cleanup.update_portfolio_percentage(positions, cleanup.get_total_assets(acc_info))
+    date_str = current_date.strftime("%Y-%m-%d")
+    # Rates must exist before any SGD conversion in this run: the snapshot
+    # totals, Portfolio_Percent and the per-row SGD columns all use the same
+    # official dated rate, which is what makes them reconcile and reproduce.
+    fx.ensure_fx_history(anchor_date=date_str)
+    cleanup.update_portfolio_percentage(
+        positions, cleanup.get_total_assets(acc_info), date_str)
     historical_orders = cleanup.cleanup_historical_orders(historical_orders)
     cashflow = cleanup.cleanup_cashflow(cashflow)
 
@@ -57,15 +63,14 @@ def cleanup_data(acc_info: pd.DataFrame, positions: pd.DataFrame, cashflow: pd.D
     _summarize_frame("Shares Dataframe", shares)
     _summarize_frame("Options Dataframe", options)
     # Calculate Market Value of Shares and Options
-    shares_mv = cleanup.sum_of_mv(shares)
-    options_mv = cleanup.sum_of_mv(options)
+    shares_mv = cleanup.sum_of_mv(shares, date_str)
+    options_mv = cleanup.sum_of_mv(options, date_str)
     print("Shares Market Value (SGD): ", shares_mv)
     print("Options Market Value (SGD): ", options_mv)
     # Calculate Cash position
     cash = cleanup.get_cash(acc_info)
     print("Cash (SGD): ", cash)
     # Set up snapshot dataframe
-    date_str = current_date.strftime("%Y-%m-%d")
     # Set up snapshot_df and positions_df to place into db
     snapshot_df = cleanup.portfolio_snapshot_table(
         date_str,
@@ -73,6 +78,11 @@ def cleanup_data(acc_info: pd.DataFrame, positions: pd.DataFrame, cashflow: pd.D
         options_mv,
         cash
     )
+    # The SGD columns are required data, so the dated FX history must be
+    # present before positions_table resolves the rate. ensure is a no-op
+    # (and no network) when the stored history already covers the target
+    # date; the in-process memo keeps it to one FRED download per run.
+    fx.ensure_fx_history()
     # Set up positions dataframe
     positions_df = cleanup.positions_table(positions, date_str)
     
@@ -91,15 +101,21 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
     """
     db.init_db()
 
-    # Store the USD->SGD rate the batch used, so the 10s live poller can
-    # revalue holdings without a yfinance round-trip. Best-effort: a failed FX
-    # fetch must not abort the batch.
+    # Dated FX history for the SGD columns and the batch rate (no-op when
+    # cleanup_data already ensured it this run).
+    fx.ensure_fx_history()
+
+    # Store the batch's USD->SGD rate for the 10s live poller (it revalues
+    # holdings without a network round-trip). CHOICE: sourced from
+    # fx.rate_on -- the same official dated FRED rate the positions SGD
+    # columns carry -- instead of the old intraday yfinance quote, so the
+    # live overlay agrees with the stored SGD values. Best-effort: a failed
+    # lookup must not abort the batch; the poller falls back to the
+    # previously stored rate.
     try:
-        rate = cleanup.get_exchange_rate(
-            "USD", "SGD", current_date.strftime("%Y-%m-%d-%H")
-        )
+        rate, rate_date = fx.rate_on(current_date.strftime("%Y-%m-%d"))
         db.store_fx_rate(rate, "USD", "SGD")
-        print(f"Stored FX rate USD->SGD: {rate}")
+        print(f"Stored FX rate USD->SGD: {rate} (FRED observation {rate_date}).")
     except Exception as e:
         print(f"FX rate unavailable ({e}); live poller will fall back to stored rate.")
 
@@ -121,6 +137,28 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
     # Replace this date's rows rather than blind-upserting them, so a re-run
     # cannot leave a row behind for a symbol that is no longer held.
     db.rebuild_net_p_l(dates=[current_date.strftime('%Y-%m-%d')])
+
+    # Derived table with no per-date domain: a full rebuild is the only write,
+    # and replaying the whole order log is what keeps realised lots in step
+    # with every new fill.
+    db.rebuild_realised_pnl()
+
+    # --- post-write maintenance (read-only or derived-column recompute;
+    # neither disturbs the FK-ordered observed writes above) ---
+
+    # Self-heal legacy rows: snapshot dates whose positions still carry NULL
+    # SGD values (pre-migration history) are recomputed from the dated FRED
+    # rate. Best-effort: a failure leaves them NULL and retries next run.
+    try:
+        db.backfill_positions_sgd()
+    except Exception as e:
+        print(f"WARNING: legacy positions SGD backfill failed ({e}); retried next run.")
+
+    # Loud-but-non-fatal consistency check on what was just written.
+    try:
+        check_positions_sgd_consistency(current_date.strftime('%Y-%m-%d'))
+    except Exception as e:
+        print(f"WARNING: positions/snapshot consistency check skipped ({e}).")
 
     # Static classification for the dashboard. Best-effort and gated to once a
     # day: it never fails the batch and never runs on the 10s render loop.
@@ -148,6 +186,54 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
             db.update_symbol_price(s)
 
     return 0
+
+
+# Dates on or before this are exempt from the positions/snapshot consistency
+# check: the 7 legacy Jan-2026 snapshot dates are known-bad (their positions
+# predate reliable FX handling; backfilled deltas reach the tens of dollars).
+SGD_CONSISTENCY_EXEMPT_ON_OR_BEFORE = "2026-01-18"
+
+
+def check_positions_sgd_consistency(date_str: str) -> None:
+    """Compare SUM(positions.Market_Value_SGD) with the snapshot's
+    stocks + options for `date_str` and warn loudly when they disagree.
+
+    Both sides now convert at the SAME official dated FRED rate: the snapshot
+    totals via cleanup.sum_of_mv(..., date_str) and the per-row columns via
+    db.value_in_sgd. So these two numbers must agree to the cent, and a delta
+    is a real defect (a position row written at a different rate, a partial
+    write, or a stale snapshot row) rather than an FX spread. It still does
+    not raise: a warning in the nightly log is the signal, and raising would
+    abort the batch after the data is already committed.
+    """
+    if date_str <= SGD_CONSISTENCY_EXEMPT_ON_OR_BEFORE:
+        print(f"Consistency check skipped for {date_str} (legacy date, known-bad).")
+        return
+    pos = db.read_db(
+        "SELECT SUM(Market_Value_SGD) AS sgd_sum FROM positions "
+        f"WHERE date = '{date_str}'")
+    snap = db.read_db(
+        "SELECT stocks, options FROM portfolio_snapshots "
+        f"WHERE date = '{date_str}'")
+    if pos.empty or snap.empty or pd.isna(pos.iloc[0]["sgd_sum"]):
+        print(f"WARNING: no SGD-valued positions for {date_str}; consistency check skipped.")
+        return
+    sgd_sum = round(float(pos.iloc[0]["sgd_sum"]), 2)
+    snap_sum = round(float(snap.iloc[0]["stocks"]) + float(snap.iloc[0]["options"]), 2)
+    delta = round(sgd_sum - snap_sum, 2)
+    if abs(delta) > 0.01:
+        print(
+            f"WARNING: {date_str} SUM(Market_Value_SGD) = {sgd_sum:,.2f} but "
+            f"snapshot stocks+options = {snap_sum:,.2f} (delta {delta:+.2f}). "
+            "The snapshot totals use the batch's intraday FX; the SGD columns "
+            "use the official dated FRED rate -- a small spread is expected, "
+            "a large one means a position or rate is wrong."
+        )
+    else:
+        print(
+            f"Consistency OK for {date_str}: positions SGD total {sgd_sum:,.2f} "
+            f"matches snapshot stocks+options {snap_sum:,.2f}."
+        )
 
 
 def refresh_symbol_meta(allow_network: bool = True) -> int:

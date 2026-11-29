@@ -9,6 +9,17 @@
   1. Streamlit dashboard (operational): `streamlit_app.py`
   2. Power BI analysis/reporting: `source/export_powerbi.py` ->
      `powerbi/export/*.csv`, `powerbi/PowerBI` PBIP project files with images
+- Two currencies only; one FX pair. Rates come from FRED `DEXSIUS` (noon
+  USD/SGD) in `fx_rate`. Resolve ONLY via `fx.rate_on(date)` or
+  `db.value_in_sgd(...)`: exact date, else most recent prior, else RAISE.
+  Never assume 1.0, never use intraday yfinance in a stored path.
+- `positions.Market_Value_SGD` / `P_L_SGD` use the snapshot date's rate.
+  Snapshot totals, `Portfolio_Percent`, `net_cashflow` (drives NAV/units) and
+  `income_by_date` use the same rate, so they reconcile. Each run prints a
+  consistency line; a delta there is a defect, not an FX spread.
+- `realised_pnl_table` is derived FIFO, rebuilt in full each run. A sell not
+  covered by log BUYs is `avg_cost` or `basis_unknown` (NULL P&L) — never
+  dropped, never zero-filled.
 
 ## Credentials
 
@@ -38,13 +49,8 @@
 
 ## Conventions
 
-- User owns git commits.
-- The dashboard never writes to the database. Refresh goes through `main.py`
-  (run_daily.bat, or the sidebar button which shells out to it).
-- Power BI report is saved as PBIP (TMDL) under powerbi/: the Report/ and
-  SemanticModel/ definition folders ARE committed (that is the point of PBIP);
-  machine-local files are NOT: **/.pbi/ (caches + securityBindings credential blob),
-  StaticResources/, *.abf.
+- The dashboard is read-only. `main.py` is the only writer; refresh is the
+  scheduled batch (run_daily.bat). No sidebar, no refresh button.
 
 ## Power BI learning project
 
