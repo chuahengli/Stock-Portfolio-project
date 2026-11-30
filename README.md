@@ -207,6 +207,15 @@ legacy date ever drifts, `python -m source.recon --check` lists the dates and
 `SUM(positions.Market_Value_SGD)` and replays the NAV/unit chain (cash is
 preserved as observed).
 
+The derived daily series is built by `python -m source.derived` (the nightly
+batch does it too). `daily_nav` carries the observed snapshot days only; the
+108 unobserved business days in the span are deliberately not filled, because
+the order log cannot reconstruct holdings for them (a backward replay matches on
+99 of 178 consecutive pairs) and options have no price series. What the series
+fixes instead is spacing: `daily_return.basis_days` records the real distance
+between observations, so `--vol` annualises by variance-time rather than
+assuming one row per trading day.
+
 ## How to run the tests
 
 ```bash

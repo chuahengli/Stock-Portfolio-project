@@ -7,6 +7,7 @@ work depends on them). This script implements that contract.
 Usage (from the project root):
     pipenv run python -m source.export_powerbi              # full run (tries Yahoo enrichment)
     pipenv run python -m source.export_powerbi --no-enrich  # offline-safe, cache only
+    pipenv run python -m source.export_powerbi --no-enrich --v2  # + daily_nav/return
 
 Output: powerbi/export/{dim_date,dim_symbol,fact_snapshots,fact_positions,
 fact_cashflow,fact_trades,fact_benchmark,fact_prices}.csv  (8 files, utf-8-sig/BOM)
@@ -482,11 +483,26 @@ def build_fact_prices(conn: sqlite3.Connection, inception: str) -> pd.DataFrame:
     return df[["Date", "Symbol", "Close"]]
 
 
+def build_daily_nav(conn: sqlite3.Connection) -> pd.DataFrame:
+    # Opt-in (--v2) extras, keyed on 'Date' (capital D) so Power BI can relate
+    # them to dim_date without a rename in Power Query.
+    df = pd.read_sql_query("SELECT * FROM daily_nav ORDER BY Date", conn)
+    cols = ["Date", "total_assets_sgd", "stocks_sgd", "options_sgd",
+            "cash_sgd", "source", "price_coverage", "stale_option_days",
+            "units", "nav"]
+    return df[cols]
+
+
+def build_daily_return(conn: sqlite3.Connection) -> pd.DataFrame:
+    df = pd.read_sql_query("SELECT * FROM daily_return ORDER BY Date", conn)
+    return df[["Date", "ret", "basis_days", "source"]]
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
-def run(allow_network: bool = True) -> int:
+def run(allow_network: bool = True, v2: bool = False) -> int:
     if not settings.MOOMOO_PORTFOLIO_DB_PATH.exists():
         print("No database found - run `pipenv run python main.py` first.")
         return 1
@@ -517,10 +533,30 @@ def run(allow_network: bool = True) -> int:
         path = EXPORT_DIR / f"{name}.csv"
         tables[name].to_csv(path, index=False, encoding="utf-8-sig")
 
+    v2_tables: dict[str, pd.DataFrame] = {}
+    if v2:
+        try:
+            v2_tables["daily_nav"] = build_daily_nav(conn)
+        except Exception:
+            print("daily_nav table not found - skipping --v2 files.")
+        if "daily_nav" in v2_tables:
+            try:
+                v2_tables["daily_return"] = build_daily_return(conn)
+            except Exception:
+                # Optional companion table: an empty-but-typed file keeps
+                # downstream Power Query from breaking on a missing file.
+                v2_tables["daily_return"] = pd.DataFrame(
+                    columns=["Date", "ret", "basis_days", "source"])
+            for name, df in v2_tables.items():
+                path = EXPORT_DIR / f"{name}.csv"
+                df.to_csv(path, index=False, encoding="utf-8-sig")
+
     print(f"Power BI export complete. Last DB snapshot: {last_snap}.")
     print(f"Export folder: {EXPORT_DIR}")
     for name in CONTRACT_FILES:
         print(f"  {name}.csv: {len(tables[name]):>7} rows")
+    for name in v2_tables:
+        print(f"  {name}.csv: {len(v2_tables[name]):>7} rows")
     return 0
 
 
@@ -528,7 +564,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Export star-schema CSVs for Power BI.")
     ap.add_argument("--no-enrich", action="store_true",
                     help="Skip network sector/industry lookup (cache only).")
-    return run(allow_network=not ap.parse_args().no_enrich)
+    ap.add_argument("--v2", action="store_true",
+                    help="Also export daily_nav.csv (+ daily_return.csv when "
+                         "available) from the v2 daily tables.")
+    return run(allow_network=not ap.parse_args().no_enrich,
+               v2=ap.parse_args().v2)
 
 
 if __name__ == "__main__":

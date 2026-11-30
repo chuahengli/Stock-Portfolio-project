@@ -1,5 +1,5 @@
 """Entry point: fetch from the broker, clean, and store one day's snapshot."""
-from source import moomoo_api, cleanup, db, fx
+from source import moomoo_api, cleanup, db, fx, derived
 from source.export_powerbi import fetch_symbol_meta_bulk, load_meta
 from config import settings
 from datetime import date, datetime, timedelta
@@ -142,6 +142,14 @@ def update_db(snapshot_df: pd.DataFrame, positions_df: pd.DataFrame, cashflow: p
     # and replaying the whole order log is what keeps realised lots in step
     # with every new fill.
     db.rebuild_realised_pnl()
+
+    # Same reasoning for the daily series: a full rebuild keeps `daily_return`
+    # aligned with the snapshot grid, and the variance-time annualiser reads
+    # `basis_days` from it, so it must run after the snapshot write above.
+    try:
+        derived.rebuild()
+    except Exception as e:
+        print(f"WARNING: derived daily series rebuild failed ({e}); retried next run.")
 
     # --- post-write maintenance (read-only or derived-column recompute;
     # neither disturbs the FK-ordered observed writes above) ---
